@@ -290,9 +290,9 @@ In the dashboard: **Riders → SIP column → Set up** (or the account) opens th
 
 | Field | Type | Example |
 |---|---|---|
-| `sipUsername` | string | `09678771660` |
+| `sipUsername` | string | `09600000000` |
 | `sipPassword` | string | the SIP password |
-| `sipDomain` | string | `203.76.101.50` |
+| `sipDomain` | string | `203.0.113.10` |
 | `sipPort` | number | `5060` (optional) |
 | `sipDisplayName` | string | optional |
 
@@ -421,7 +421,7 @@ Any other push is shown as a normal notification. Both switches are in **Setting
   "message": {
     "token": "<device FCM token>",
     "android": { "priority": "high" },
-    "data": { "type": "call", "caller_uri": "sip:01XXXXXXXXX@203.76.101.50", "caller_name": "Customer" }
+    "data": { "type": "call", "caller_uri": "sip:01XXXXXXXXX@203.0.113.10", "caller_name": "Customer" }
   }
 }
 ```

@@ -10,7 +10,7 @@ class DialNumberTest {
         assertEquals("01712345678", toDialableNumber("+8801712345678"))
         assertEquals("01712345678", toDialableNumber("008801712345678"))
         assertEquals("01712345678", toDialableNumber("8801712345678"))
-        assertEquals("09678771660", toDialableNumber("+8809678771660"))
+        assertEquals("09600000000", toDialableNumber("+8809600000000"))
     }
 
     @Test
