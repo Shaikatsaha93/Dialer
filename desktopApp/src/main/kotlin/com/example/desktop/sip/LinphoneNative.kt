@@ -114,6 +114,10 @@ interface LinphoneNative : Library {
     fun linphone_call_is_recording(call: Pointer): Byte
     fun linphone_call_get_state(call: Pointer): Int
     fun linphone_call_get_remote_address(call: Pointer): Pointer?
+    fun linphone_call_get_dir(call: Pointer): Int
+    /** The call whose transfer (REFER) made the SDK start [call], or null */
+    fun linphone_call_get_transferer_call(call: Pointer): Pointer?
+    fun linphone_call_get_refer_to(call: Pointer): String?
     fun linphone_call_ref(call: Pointer): Pointer
     fun linphone_call_unref(call: Pointer)
     fun linphone_core_get_calls(core: Pointer): Pointer?
@@ -170,10 +174,14 @@ interface LinphoneNative : Library {
         const val CALL_PAUSING = 9
         const val CALL_PAUSED = 10
         const val CALL_RESUMING = 11
+        const val CALL_REFERRED = 12
         const val CALL_ERROR = 13
         const val CALL_END = 14
         const val CALL_INCOMING_EARLY_MEDIA = 17
         const val CALL_RELEASED = 19
+
+        // LinphoneCallDir
+        const val CALL_DIR_OUTGOING = 0
 
         // LinphoneRegistrationState
         const val REG_NONE = 0

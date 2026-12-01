@@ -22,6 +22,7 @@ import com.example.desktop.sip.LinphoneNative.Companion.CALL_OUTGOING_RINGING
 import com.example.desktop.sip.LinphoneNative.Companion.CALL_PAUSED
 import com.example.desktop.sip.LinphoneNative.Companion.CALL_PAUSING
 import com.example.desktop.sip.LinphoneNative.Companion.CALL_PUSH_INCOMING_RECEIVED
+import com.example.desktop.sip.LinphoneNative.Companion.CALL_REFERRED
 import com.example.desktop.sip.LinphoneNative.Companion.CALL_RELEASED
 import com.example.desktop.sip.LinphoneNative.Companion.CALL_RESUMING
 import com.example.desktop.sip.LinphoneNative.Companion.CALL_STREAMS_RUNNING
@@ -642,8 +643,73 @@ class DesktopSipManager : SipManager {
         sip.launch { secondaryCall?.let { native.linphone_call_terminate(it) } }
     }
 
+    /**
+     * Call transfer (SIP REFER) is turned off. The SDK answers a REFER by placing a new call to
+     * the address in it by itself, so whoever is on a call with this PC could make it dial any
+     * number (e.g. international or premium) on the user's account: a known toll-fraud trick.
+     * The app has no transfer feature, so every call the SDK starts because of a REFER (it has a
+     * transferer call) is ended at once and otherwise ignored. Returns true for such calls.
+     */
+    private fun blockCallTransfer(call: Pointer, state: Int): Boolean {
+        val n = native
+        if (state == CALL_REFERRED) {
+            log("[Security] Blocked a call transfer to ${n.linphone_call_get_refer_to(call) ?: "?"}")
+            return true
+        }
+        val key = Pointer.nativeValue(call)
+        // The SDK put our call on hold for the refused transfer: take it off hold once it is held
+        if (state == CALL_PAUSED && resumeAfterBlockedTransfer.remove(key)) {
+            val ref = n.linphone_call_ref(call)
+            sip.launch {
+                try { if (n.linphone_call_get_state(ref) == CALL_PAUSED) n.linphone_call_resume(ref) } finally { n.linphone_call_unref(ref) }
+            }
+            return false // the call screen still sees it, until Resuming
+        }
+        if (state == CALL_END || state == CALL_ERROR || state == CALL_RELEASED) resumeAfterBlockedTransfer.remove(key)
+        val known = blockedTransferCalls.containsKey(key)
+        if (!known) {
+            if (n.linphone_call_get_dir(call) != LinphoneNative.CALL_DIR_OUTGOING) return false
+            val transferer = n.linphone_call_get_transferer_call(call) ?: return false
+            blockedTransferCalls[key] = n.linphone_call_ref(transferer)
+            resumeAfterBlockedTransfer.add(Pointer.nativeValue(transferer))
+            log("[Security] Ending the call started for a transfer to ${remoteUri(call)}")
+        }
+        // Never end it from inside these callbacks: they run while the SDK is still creating the
+        // call for the transfer, and ending it there crashes the SDK (it then reports the transfer
+        // state on the released call). Posted to the Linphone thread, it runs as soon as the SDK
+        // returns, before the other side can answer.
+        if (!known) {
+            val ref = n.linphone_call_ref(call)
+            sip.launch {
+                try { endTransferCall(ref) } finally { n.linphone_call_unref(ref) }
+            }
+        }
+        if (state == CALL_RELEASED) blockedTransferCalls.remove(key)?.let { transferer ->
+            // Already held by now: take it off hold (otherwise that happens when it reaches Paused)
+            sip.launch {
+                if (n.linphone_call_get_state(transferer) == CALL_PAUSED &&
+                    resumeAfterBlockedTransfer.remove(Pointer.nativeValue(transferer))
+                ) n.linphone_call_resume(transferer)
+                n.linphone_call_unref(transferer)
+            }
+        }
+        return true
+    }
+
+    /** Our calls the SDK put on hold for a refused transfer; they are taken off hold again */
+    private val resumeAfterBlockedTransfer = mutableSetOf<Long>()
+
+    private fun endTransferCall(call: Pointer) {
+        val state = native.linphone_call_get_state(call)
+        if (state != CALL_END && state != CALL_ERROR && state != CALL_RELEASED) native.linphone_call_terminate(call)
+    }
+
+    /** Calls started by a refused transfer that are being ended, with the call that asked for it */
+    private val blockedTransferCalls = mutableMapOf<Long, Pointer>()
+
     private fun onCallState(c: Pointer, call: Pointer, state: Int, message: String) {
         val n = native
+        if (blockCallTransfer(call, state)) return
         updateRecording(c, call, state)
         val uri = remoteUri(call)
         val name = n.linphone_call_get_remote_address(call)?.let { n.linphone_address_get_display_name(it) }

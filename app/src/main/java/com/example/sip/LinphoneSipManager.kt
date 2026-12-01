@@ -257,6 +257,7 @@ class LinphoneSipManager(
             message: String
         ) {
             Log.d(TAG, "Linphone call state changed: $state, message: $message, addr=${call.remoteAddress?.asStringUriOnly()}")
+            if (blockCallTransfer(call, state)) return
             // One plain line saying why a call failed (e.g. "404 Not Found"), easy to spot in
             // the diagnostics copy among the SIP messages
             if (state == Call.State.Error || state == Call.State.End) {
@@ -553,6 +554,71 @@ class LinphoneSipManager(
      * Every 2s while in a conference, logs per leg: codec, direction, RTP in/out kbit/s and loss.
      * "in 0.0" on a leg means that caller's audio never reaches the mixer.
      */
+    /**
+     * Call transfer (SIP REFER) is turned off. The SDK answers a REFER by placing a new call to
+     * the address in it by itself, so whoever is on a call with this phone could make it dial
+     * any number (e.g. international or premium) on the user's account: a known toll-fraud
+     * trick. The app has no transfer feature, so every call the SDK starts because of a REFER
+     * (it has a transferer call) is ended at once and otherwise ignored. Returns true for
+     * such calls, so they never reach the call screen, history or call report.
+     */
+    private fun blockCallTransfer(call: Call, state: Call.State): Boolean {
+        if (state == Call.State.Referred) {
+            val target = call.referTo ?: "?"
+            Log.w(TAG, "Call transfer request to $target refused (transfer is turned off)")
+            _diagnosticLogs.value = (_diagnosticLogs.value +
+                "[Security] Blocked a call transfer to $target").takeLast(DIAGNOSTIC_LINES)
+            return true
+        }
+        // The SDK put our call on hold for the refused transfer: take it off hold once it is held
+        if (state == Call.State.Paused && resumeAfterBlockedTransfer.remove(call)) {
+            mainHandler.post { resumeIfPaused(call) }
+            return false // the call screen still sees it, until Resuming
+        }
+        if (state in TERMINAL_STATES) resumeAfterBlockedTransfer.remove(call)
+        val known = blockedTransferCalls.containsKey(call)
+        val transferer = if (known) blockedTransferCalls[call] else call.transfererCall
+        if (!known && (call.dir != Call.Dir.Outgoing || transferer == null)) return false
+        if (!known) {
+            blockedTransferCalls[call] = transferer
+            transferer?.let { resumeAfterBlockedTransfer.add(it) }
+            Log.w(TAG, "Ending the call the SDK started for a transfer to ${call.remoteAddress?.asStringUriOnly()}")
+        }
+        // Never end it from inside these callbacks: they run while the SDK is still creating the
+        // call for the transfer, and ending it there crashes the SDK (it then reports the transfer
+        // state on the released call). Posted to the front of the main queue, it runs as soon as
+        // the SDK returns, before the other side can answer.
+        if (!known) mainHandler.postAtFrontOfQueue { endTransferCall(call) }
+        if (state == Call.State.Released) {
+            blockedTransferCalls.remove(call)
+            // Already held by now: take it off hold (otherwise that happens when it reaches Paused)
+            transferer?.let { t ->
+                mainHandler.post {
+                    if (t.state == Call.State.Paused && resumeAfterBlockedTransfer.remove(t)) resumeIfPaused(t)
+                }
+            }
+        }
+        return true
+    }
+
+    private fun resumeIfPaused(call: Call) {
+        if (call.state != Call.State.Paused) return
+        try { call.resume() } catch (e: Throwable) { Log.w(TAG, "Resume after blocked transfer: ${e.message}") }
+    }
+
+    /** Our calls the SDK put on hold for a refused transfer; they are taken off hold again */
+    private val resumeAfterBlockedTransfer = mutableSetOf<Call>()
+
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    private fun endTransferCall(call: Call) {
+        if (call.state in TERMINAL_STATES) return
+        try { call.terminate() } catch (e: Throwable) { Log.w(TAG, "Ending transfer call: ${e.message}") }
+    }
+
+    /** Calls started by a refused transfer that are being ended, with the call that asked for it */
+    private val blockedTransferCalls = mutableMapOf<Call, Call?>()
+
     private fun startConferenceStatsLogger() {
         confStatsJob?.cancel()
         confStatsJob = scope.launch {
