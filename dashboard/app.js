@@ -10,7 +10,8 @@ import {
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
 import {
   getFirestore, collection, doc, query, where, onSnapshot, getDoc, setDoc, updateDoc,
-  deleteDoc, deleteField, arrayUnion, Timestamp, serverTimestamp, connectFirestoreEmulator
+  deleteDoc, deleteField, arrayUnion, Timestamp, serverTimestamp, connectFirestoreEmulator,
+  getDocs, writeBatch
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 import {
   getDatabase, ref, onValue, off, set, remove, get, query as dbQuery, orderByKey, endAt
@@ -202,7 +203,8 @@ function renderCompanySelect() {
   }
   const c = state.companies.get(pick);
   const exp = c && toMillis(c.expiresAt);
-  showBanner(exp && exp < Date.now() ? `The subscription of ${c.name || pick} has ended: its riders cannot use the app. Contact the admin to renew.` : '');
+  showBanner(c?.blocked ? `${c.name || pick} is blocked by the admin: its riders cannot use the app.`
+    : exp && exp < Date.now() ? `The subscription of ${c.name || pick} has ended: its riders cannot use the app. Contact the admin to renew.` : '');
 }
 
 $('company-select').addEventListener('change', (e) => selectCompany(e.target.value));
@@ -212,6 +214,8 @@ function selectCompany(code) {
   state.company = code;
   localStorageSet('company', code);
   $('company-code').textContent = code;
+  // A blocked company's own admins have no access to its data (the banner says why)
+  if (!state.isAdmin && state.companies.get(code)?.blocked) { renderRiders(); renderMap(); return; }
   // Live positions
   const liveRef = ref(db, `live/${code}`);
   onValue(liveRef, (snap) => {
@@ -1174,13 +1178,19 @@ function renderCompanies() {
     const exp = toMillis(c.expiresAt);
     const ended = exp && exp < Date.now();
     const days = el('select', {}, ...[30, 90, 365].map((d) => el('option', { value: d }, `${d} days`)), el('option', { value: 0 }, 'No limit'));
+    const status = c.blocked ? el('span', { class: 'status blocked' }, 'Blocked')
+      : el('span', { class: `status ${ended ? 'expired' : 'active'}` }, exp ? (ended ? `Ended ${dateText(exp)}` : `Until ${dateText(exp)}`) : 'No limit');
     return el('tr', {},
       el('td', {}, el('b', {}, code)),
       el('td', {}, c.name || ''),
       el('td', {}, (c.adminEmails || []).join(', ') || el('span', { class: 'muted' }, 'none'),
         ' ', el('button', { class: 'link', onclick: () => addCompanyAdmin(code) }, '+ Add')),
-      el('td', {}, el('span', { class: `status ${ended ? 'expired' : 'active'}` }, exp ? (ended ? `Ended ${dateText(exp)}` : `Until ${dateText(exp)}`) : 'No limit')),
-      el('td', {}, el('div', { class: 'row' }, days, el('button', { onclick: () => extendCompany(code, c, +days.value) }, 'Extend')))
+      el('td', {}, status),
+      el('td', {}, el('div', { class: 'row' }, days, el('button', { onclick: () => extendCompany(code, c, +days.value) }, 'Extend'),
+        c.blocked
+          ? el('button', { onclick: () => setCompanyBlocked(code, c, false) }, 'Unblock')
+          : el('button', { class: 'danger', onclick: () => setCompanyBlocked(code, c, true) }, 'Block'),
+        el('button', { class: 'danger', onclick: () => deleteCompany(code, c) }, 'Delete')))
     );
   }));
 }
@@ -1253,5 +1263,54 @@ async function addCompanyAdmin(code) {
     alert(`${email} can now sign in and manage ${code}.`);
   } catch (err) {
     alert(err.code === 'auth/email-already-in-use' ? 'That email already has an account.' : 'Could not add: ' + err.message);
+  }
+}
+
+/** Runs [change] on every rider record of a company, in batches (Firestore allows 500 writes each). */
+async function forEachCompanyDevice(code, change) {
+  const snap = await getDocs(query(collection(fs, 'devices'), where('companyId', '==', code)));
+  for (let i = 0; i < snap.docs.length; i += 400) {
+    const batch = writeBatch(fs);
+    snap.docs.slice(i, i + 400).forEach((d) => change(batch, d.ref));
+    await batch.commit();
+  }
+  return snap.size;
+}
+
+/**
+ * Block: the company's riders are locked out (firestore.rules checks companies/{code}.blocked) and its
+ * admins lose the live map, calls and routes. Nothing is deleted, so Unblock restores everything.
+ */
+async function setCompanyBlocked(code, c, blocked) {
+  const name = c.name || code;
+  if (!confirm(blocked
+    ? `Block ${name} (${code})?\n\nIts riders' apps lock and their SIP accounts are removed from the phones. Its admins can no longer manage riders. Nothing is deleted: Unblock brings it back.`
+    : `Unblock ${name} (${code})? Its approved riders can use the app again.`)) return;
+  try {
+    await updateDoc(doc(fs, 'companies', code), { blocked: blocked ? true : deleteField() });
+    // Touch every rider record too: an open app re-checks its access as soon as its record changes
+    await forEachCompanyDevice(code, (batch, ref) => batch.update(ref, { companyBlocked: blocked ? true : deleteField() }));
+    // Realtime Database rules cannot read Firestore: take away (or give back) the admins' access there
+    if (blocked) await remove(ref(db, `companyAdmins/${code}`));
+    else await Promise.all((c.adminUids || []).map((uid) => set(ref(db, `companyAdmins/${code}/${uid}`), true)));
+  } catch (err) {
+    alert(`Could not ${blocked ? 'block' : 'unblock'}: ` + err.message);
+  }
+}
+
+/** Delete: the company, its rider records and all its live, call and route data. Cannot be undone. */
+async function deleteCompany(code, c) {
+  const typed = prompt(`Delete ${c.name || code} for good?\n\nThis deletes the company, all its rider records (their apps lock and the SIP accounts are removed from the phones), and all its call reports and routes. It cannot be undone.\n\nType the code ${code} to confirm:`);
+  if (typed == null) return;
+  if (typed.trim().toUpperCase() !== code) { alert('The code did not match. Nothing was deleted.'); return; }
+  try {
+    const riders = await forEachCompanyDevice(code, (batch, ref) => batch.delete(ref));
+    await Promise.all(['companyAdmins', 'members', 'live', 'companySettings', 'calls', 'tracks']
+      .map((path) => remove(ref(db, `${path}/${code}`))));
+    await deleteDoc(doc(fs, 'companies', code));
+    if (state.company === code) { stopCompany(); state.company = null; }
+    alert(`${code} deleted (${riders} rider record${riders === 1 ? '' : 's'}).\n\nIts admin sign-ins (${(c.adminEmails || []).join(', ') || 'none'}) still exist in Firebase Authentication: they can no longer see anything, but delete them in the Firebase console if you want to reuse those emails.`);
+  } catch (err) {
+    alert('Could not delete: ' + err.message);
   }
 }

@@ -15,14 +15,18 @@ service cloud.firestore {
     }
 
     // A company's admin: a Firebase email/password user listed in companies/{cid}.adminUids.
-    // Manages only that company's riders (devices with companyId == cid).
+    // Manages only that company's riders (devices with companyId == cid), and nothing while
+    // the main admin has blocked the company.
     function isCompanyAdmin(cid) {
-      return request.auth != null && request.auth.uid in company(cid).adminUids;
+      return request.auth != null && request.auth.uid in company(cid).adminUids &&
+        company(cid).get('blocked', false) != true;
     }
 
-    // The company's subscription (set by the admin). Its riders are locked out when it ends.
+    // The company's subscription (set by the admin). Its riders are locked out when it ends,
+    // or when the main admin blocks the company (companies/{cid}.blocked).
     function companyActive(cid) {
-      return company(cid).get('expiresAt', null) == null || company(cid).expiresAt > request.time;
+      return company(cid).get('blocked', false) != true &&
+        (company(cid).get('expiresAt', null) == null || company(cid).expiresAt > request.time);
     }
 
     // One record per delivery company: companies/{code}. The code (e.g. PATHAO7) is what
@@ -68,6 +72,7 @@ service cloud.firestore {
       allow get: if isOwner() && (
         resource == null ||
         (resource.data.approved == true && notExpired() &&
+          resource.data.get('companyBlocked', false) != true &&
           (companyId() == null || companyActive(companyId()))) ||
         (resource.data.approved != true && !('sipPassword' in resource.data))
       );
@@ -81,7 +86,8 @@ service cloud.firestore {
         request.resource.data.phone is string && request.resource.data.phone.size() <= 20 &&
         (!('companyId' in request.resource.data) ||
           (request.resource.data.companyId is string &&
-            exists(/databases/$(database)/documents/companies/$(request.resource.data.companyId))));
+            exists(/databases/$(database)/documents/companies/$(request.resource.data.companyId)) &&
+            get(/databases/$(database)/documents/companies/$(request.resource.data.companyId)).data.get('blocked', false) != true));
 
       // The app may make exactly two changes to its own record:
       allow update: if isOwner() && (
