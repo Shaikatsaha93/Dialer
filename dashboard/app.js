@@ -175,7 +175,18 @@ function watchCompanies() {
     ? collection(fs, 'companies')
     : query(collection(fs, 'companies'), where('adminUids', 'array-contains', state.user.uid));
   state.unsubCompanies = onSnapshot(q, (snap) => {
-    state.companies = new Map(snap.docs.map((d) => [d.id, d.data()]));
+    const all = snap.docs.map((d) => [d.id, d.data()]);
+    // A company admin only works with companies that are not blocked; with none left
+    // (blocked or deleted by the main admin) they are signed out, also while signed in
+    const usable = state.isAdmin ? all : all.filter(([, c]) => !c.blocked);
+    if (!state.isAdmin && !usable.length) {
+      $('login-error').textContent = all.length
+        ? 'Your company has been blocked by the admin. Contact the admin.'
+        : 'This account is not the admin of any company.';
+      signOut(auth);
+      return;
+    }
+    state.companies = new Map(usable);
     renderCompanySelect();
     if (state.isAdmin) renderCompanies();
     if (!state.companies.size) {
