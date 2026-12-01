@@ -23,6 +23,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 class SipForegroundService : Service() {
@@ -34,6 +35,10 @@ class SipForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     // Foreground service type currently in effect (-1 = not in the foreground yet)
     private var foregroundType = -1
+    /** What the notification shows now: an unchanged one is not posted again. */
+    private var shownNotification: List<Any?>? = null
+    /** When the current call was answered, for the notification's own call timer. */
+    private var connectedSince: Long? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -149,10 +154,15 @@ class SipForegroundService : Service() {
     private fun observeCallState() {
         stateCollectJob?.cancel()
         stateCollectJob = scope.launch {
-            SoftphoneApp.instance.sipManager.callState.collectLatest { state ->
+            // The app coming on screen or going away changes how a ringing call is shown
+            combine(SoftphoneApp.instance.sipManager.callState, MainActivity.isVisible) { state, visible -> state to visible }
+                .collectLatest { (state, appVisible) ->
                 val keepAlive = SoftphoneApp.instance.settingsRepository.settings.value.backgroundKeepAlive
+                // The separate ringing notification lives only while a call rings with the app away
+                if (state !is CallState.Incoming || appVisible) cancelRinging()
                 when (state) {
                     is CallState.Idle -> {
+                        connectedSince = null
                         if (keepAlive) {
                             val regStatus = SoftphoneApp.instance.sipManager.registrationState.value
                             updateNotification(STANDBY_TITLE, standbyText(regStatus), isOngoingCall = false)
@@ -164,7 +174,13 @@ class SipForegroundService : Service() {
                     }
                     is CallState.Incoming -> {
                         acquireLocks()
-                        updateNotification("Incoming SIP Call", state.displayName.ifBlank { state.remoteUri }, isOngoingCall = true, isIncoming = true)
+                        val caller = state.displayName.ifBlank { state.remoteUri }
+                        if (appVisible) {
+                            // The app's own call screen shows it: only a quiet entry in the shade
+                            updateNotification("Incoming SIP Call", caller, isOngoingCall = true, isIncoming = true, appVisible = true)
+                        } else {
+                            showRinging(caller)
+                        }
                     }
                     is CallState.Outgoing -> {
                         acquireLocks()
@@ -172,12 +188,14 @@ class SipForegroundService : Service() {
                     }
                     is CallState.Connected -> {
                         acquireLocks()
-                        val durationText = formatSeconds(state.durationSeconds)
                         val title = if (state.isConference) {
-                            "👥 Conference Call (${state.participants.size + 1} parties) [$durationText]"
+                            "👥 Conference Call (${state.participants.size + 1} parties)"
                         } else {
-                            "Active SIP Call [$durationText]"
+                            "Active SIP Call"
                         }
+                        // The notification counts the call time itself, so it is not re-posted every second
+                        val startedAt = System.currentTimeMillis() - state.durationSeconds * 1000L
+                        if (connectedSince == null || kotlin.math.abs(connectedSince!! - startedAt) > 3000) connectedSince = startedAt
                         val muteText = if (state.isMuted) " [Muted]" else ""
                         val speakerText = if (state.isSpeakerOn) " [Speaker]" else ""
                         val holdText = if (state.isOnHold) " [On Hold]" else ""
@@ -186,9 +204,10 @@ class SipForegroundService : Service() {
                         } else {
                             state.displayName.ifBlank { state.remoteUri }
                         }
-                        updateNotification(title, "$callerDesc$muteText$speakerText$holdText", isOngoingCall = true, isMuted = state.isMuted, isSpeakerOn = state.isSpeakerOn)
+                        updateNotification(title, "$callerDesc$muteText$speakerText$holdText", isOngoingCall = true, isMuted = state.isMuted, isSpeakerOn = state.isSpeakerOn, callStartedAt = connectedSince)
                     }
                     is CallState.Disconnected -> {
+                        connectedSince = null
                         updateNotification("Call Ended", state.reason, isOngoingCall = false)
                     }
                 }
@@ -216,10 +235,40 @@ class SipForegroundService : Service() {
         RegistrationStatus.UNREGISTERED -> "Offline"
     }
 
+    private var ringingShown = false
+
+    /**
+     * A call rings while the app is not on screen. Android opens a full-screen intent only for a
+     * newly posted notification, not for an update of the service's own one, so the ringing call
+     * gets a notification of its own (high importance + full-screen intent) and Android picks,
+     * as for the phone's dialer or WhatsApp: locked / screen off -> full call screen, phone in
+     * use -> pop-up. The service's notification stays a quiet one meanwhile.
+     */
+    private fun showRinging(caller: String) {
+        val key = listOf("ringing", caller)
+        if (key != shownNotification || serviceType(true) != foregroundType) {
+            showForeground(buildNotification(STANDBY_TITLE, "Incoming call: $caller", isOngoingCall = false), inCall = true)
+            shownNotification = key
+        }
+        if (!ringingShown) {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.notify(RINGING_NOTIFICATION_ID, buildNotification("Incoming SIP Call", caller, isOngoingCall = true, isIncoming = true, appVisible = false))
+            ringingShown = true
+        }
+    }
+
+    private fun cancelRinging() {
+        if (!ringingShown) return
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(RINGING_NOTIFICATION_ID)
+        ringingShown = false
+    }
+
     private fun startForegroundWithNotification(title: String, text: String) {
         val inCall = SoftphoneApp.instance.sipManager.callState.value !is CallState.Idle
         foregroundType = -1
         showForeground(buildNotification(title, text, isOngoingCall = false), inCall)
+        // This placeholder replaced whatever was shown: the call state observer must post again
+        shownNotification = null
     }
 
     /**
@@ -282,9 +331,14 @@ class SipForegroundService : Service() {
         isOngoingCall: Boolean,
         isIncoming: Boolean = false,
         isMuted: Boolean = false,
-        isSpeakerOn: Boolean = false
+        isSpeakerOn: Boolean = false,
+        callStartedAt: Long? = null,
+        appVisible: Boolean = false
     ) {
-        showForeground(buildNotification(title, text, isOngoingCall, isIncoming, isMuted, isSpeakerOn), isOngoingCall)
+        val key = listOf(title, text, isOngoingCall, isIncoming, isMuted, isSpeakerOn, callStartedAt, appVisible)
+        if (key == shownNotification && serviceType(isOngoingCall) == foregroundType) return
+        showForeground(buildNotification(title, text, isOngoingCall, isIncoming, isMuted, isSpeakerOn, callStartedAt, appVisible), isOngoingCall)
+        shownNotification = key
     }
 
     private fun buildNotification(
@@ -293,7 +347,9 @@ class SipForegroundService : Service() {
         isOngoingCall: Boolean,
         isIncoming: Boolean = false,
         isMuted: Boolean = false,
-        isSpeakerOn: Boolean = false
+        isSpeakerOn: Boolean = false,
+        callStartedAt: Long? = null,
+        appVisible: Boolean = false
     ): Notification {
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -305,24 +361,44 @@ class SipForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        // Idle standby goes to a silent channel so it does not pop up on every app start;
-        // calls stay on the high-importance channel (heads-up / full screen)
+        // A ringing call while the app is not on screen goes to the high-importance channel with
+        // a full-screen intent, and Android picks one, like for the phone's dialer or WhatsApp:
+        // phone locked or screen off -> the full call screen; phone in use -> only the pop-up.
+        // With the app on screen its own call screen shows the call, so no pop-up over it.
+        // A call in progress sits quietly in the shade (low channel); idle standby goes to the
+        // silent minimum channel.
         val isCall = isOngoingCall || isIncoming
-        val builder = NotificationCompat.Builder(this, if (isCall) CHANNEL_ID else CHANNEL_STANDBY_ID)
+        val ringing = isIncoming && !appVisible
+        val channel = when {
+            ringing -> CHANNEL_ID
+            isOngoingCall -> CHANNEL_ONGOING_ID
+            else -> CHANNEL_STANDBY_ID
+        }
+        val builder = NotificationCompat.Builder(this, channel)
             .setContentTitle(title)
             .setContentText(text)
             .setSmallIcon(android.R.drawable.sym_call_outgoing)
             .setContentIntent(openAppPendingIntent)
             .setOngoing(true)
-            .setSilent(!isCall)
+            // A ringing call pops up again if the app is left while it rings
+            .setOnlyAlertOnce(!ringing)
+            .setSilent(!ringing)
             .setShowWhen(isCall)
             .setPriority(if (isCall) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_MIN)
             .setVisibility(if (isCall) NotificationCompat.VISIBILITY_PUBLIC else NotificationCompat.VISIBILITY_SECRET)
             .setCategory(if (isCall) NotificationCompat.CATEGORY_CALL else NotificationCompat.CATEGORY_SERVICE)
 
+        if (callStartedAt != null) {
+            builder.setWhen(callStartedAt).setUsesChronometer(true)
+        }
+
         if (isIncoming) {
-            val answerIntent = Intent(this, SipForegroundService::class.java).apply { action = ACTION_ANSWER }
-            val answerPendingIntent = PendingIntent.getService(this, 10, answerIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            // Answer opens the call screen too (over the lock screen if needed), like the phone's dialer
+            val answerIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(MainActivity.EXTRA_ANSWER_CALL, true)
+            }
+            val answerPendingIntent = PendingIntent.getActivity(this, 10, answerIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
             val declineIntent = Intent(this, SipForegroundService::class.java).apply { action = ACTION_HANGUP }
             val declinePendingIntent = PendingIntent.getService(this, 11, declineIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -336,26 +412,60 @@ class SipForegroundService : Service() {
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            builder.setFullScreenIntent(fullScreenPendingIntent, true)
-            builder.addAction(android.R.drawable.ic_menu_call, "Answer", answerPendingIntent)
-            builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Decline", declinePendingIntent)
+            if (ringing) builder.setFullScreenIntent(fullScreenPendingIntent, true)
+            // The system call layout (green Answer, red Decline), like the phone's dialer and
+            // WhatsApp. Android shows it only with a full-screen intent or for the foreground
+            // service's own notification, so a ringing pop-up without the full-screen permission
+            // (Android 14+, switched off by the user) falls back to coloured plain buttons.
+            if (!ringing || canUseFullScreenIntent()) {
+                // The layout shows the caller's name as the title: the line below says what it is
+                builder.setStyle(NotificationCompat.CallStyle.forIncomingCall(callPerson(text), declinePendingIntent, answerPendingIntent))
+                    .setContentText("Incoming call")
+            } else {
+                builder.addAction(android.R.drawable.ic_menu_call, coloured("Answer", ANSWER_GREEN), answerPendingIntent)
+                builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, coloured("Decline", HANG_UP_RED), declinePendingIntent)
+            }
         } else if (isOngoingCall) {
             val hangupIntent = Intent(this, SipForegroundService::class.java).apply { action = ACTION_HANGUP }
             val hangupPendingIntent = PendingIntent.getService(this, 1, hangupIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
-            val muteIntent = Intent(this, SipForegroundService::class.java).apply { action = ACTION_TOGGLE_MUTE }
-            val mutePendingIntent = PendingIntent.getService(this, 2, muteIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
             val speakerIntent = Intent(this, SipForegroundService::class.java).apply { action = ACTION_TOGGLE_SPEAKER }
             val speakerPendingIntent = PendingIntent.getService(this, 3, speakerIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
-            builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Hang Up", hangupPendingIntent)
-            builder.addAction(android.R.drawable.stat_notify_chat, if (isMuted) "Unmute" else "Mute", mutePendingIntent)
+            // System call layout: red Hang up and Speaker, as in the phone's dialer. A third button
+            // would cut "Hang up" short; Mute stays on the app's call screen (and shows in the text).
+            builder.setStyle(NotificationCompat.CallStyle.forOngoingCall(callPerson(text), hangupPendingIntent))
+                .setContentText(callStatusLine(title, text))
             builder.addAction(android.R.drawable.stat_sys_speakerphone, if (isSpeakerOn) "Earpiece" else "Speaker", speakerPendingIntent)
         }
 
         return builder.build()
     }
+
+    /** The caller shown by the call layout (the notification text starts with the name). */
+    private fun callPerson(text: String): androidx.core.app.Person =
+        androidx.core.app.Person.Builder()
+            .setName(text.substringBefore(" [").ifBlank { "Unknown" })
+            .setImportant(true)
+            .build()
+
+    /** "Calling…", or "Ongoing call · Muted · Speaker" (the text carries "[Muted]" etc. after the name). */
+    private fun callStatusLine(title: String, text: String): String {
+        if (title.startsWith("Calling")) return "Calling…"
+        val flags = Regex("""\[([^\]]+)]""").findAll(text).map { it.groupValues[1] }.toList()
+        val first = if (title.contains("Conference")) title.substringBefore(" (").removePrefix("👥 ") else "Ongoing call"
+        return (listOf(first) + flags).joinToString(" · ")
+    }
+
+    private fun canUseFullScreenIntent(): Boolean =
+        Build.VERSION.SDK_INT < 34 ||
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).canUseFullScreenIntent()
+
+    private fun coloured(label: String, color: Int): CharSequence =
+        android.text.SpannableString(label).apply {
+            setSpan(android.text.style.ForegroundColorSpan(color), 0, label.length, 0)
+        }
 
     private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -382,21 +492,30 @@ class SipForegroundService : Service() {
                 enableVibration(false)
                 lockscreenVisibility = Notification.VISIBILITY_SECRET
             }
+            // A call in progress: in the shade and status bar, but no pop-up over the screen
+            val ongoingChannel = NotificationChannel(
+                CHANNEL_ONGOING_ID,
+                "Call in progress",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "The current call, with Hang Up, Mute and Speaker"
+                setSound(null, null)
+                enableVibration(false)
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             manager.createNotificationChannel(channel)
+            manager.createNotificationChannel(ongoingChannel)
             manager.createNotificationChannel(standbyChannel)
             // A channel's importance cannot be lowered once created: drop the old (Low) one
             manager.deleteNotificationChannel(OLD_CHANNEL_STANDBY_ID)
         }
     }
 
-    private fun formatSeconds(totalSecs: Long): String {
-        val minutes = totalSecs / 60
-        val seconds = totalSecs % 60
-        return "%02d:%02d".format(minutes, seconds)
-    }
 
     override fun onDestroy() {
+        cancelRinging()
         stateCollectJob?.cancel()
         registrationCollectJob?.cancel()
         releaseLocks()
@@ -407,9 +526,13 @@ class SipForegroundService : Service() {
         private const val TAG = "SipForegroundService"
         const val CHANNEL_ID = "softphone_active_call_channel"
         const val CHANNEL_STANDBY_ID = "softphone_standby_min"
+        const val CHANNEL_ONGOING_ID = "softphone_call_in_progress"
         private const val OLD_CHANNEL_STANDBY_ID = "softphone_standby_channel"
         private const val STANDBY_TITLE = "Dialer"
         const val NOTIFICATION_ID = 2001
+        private const val RINGING_NOTIFICATION_ID = 2002
+        private const val ANSWER_GREEN = 0xFF1E8E3E.toInt()
+        private const val HANG_UP_RED = 0xFFD93025.toInt()
 
         const val ACTION_START_SERVICE = "com.example.softphone.START_CALL_SERVICE"
         const val ACTION_START_STANDBY = "com.example.softphone.START_STANDBY_SERVICE"

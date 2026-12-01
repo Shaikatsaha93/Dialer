@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
         configureLockScreenFlags()
         openAdminRequest = intent?.getBooleanExtra(EXTRA_OPEN_ADMIN, false) == true
         openChatRequest = intent?.getStringExtra(EXTRA_OPEN_CHAT)
+        answerIfRequested(intent)
 
         setContent {
             val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
@@ -153,10 +154,26 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         if (intent.getBooleanExtra(EXTRA_OPEN_ADMIN, false)) openAdminRequest = true
         intent.getStringExtra(EXTRA_OPEN_CHAT)?.let { openChatRequest = it }
+        answerIfRequested(intent)
+    }
+
+    /** "Answer" in the incoming call pop-up: answer and show the call screen, like the phone's dialer. */
+    private fun answerIfRequested(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_ANSWER_CALL, false) != true) return
+        intent.removeExtra(EXTRA_ANSWER_CALL) // not again after a rotation
+        if (SoftphoneApp.instance.sipManager.callState.value is CallState.Incoming) {
+            SoftphoneApp.instance.sipManager.acceptCall()
+        }
+    }
+
+    override fun onStop() {
+        isVisible.value = false
+        super.onStop()
     }
 
     override fun onStart() {
         super.onStart()
+        isVisible.value = true
         // A blocked/offline install re-checks each time the app is opened
         val licenseManager = SoftphoneApp.instance.licenseManager
         val state = licenseManager.state.value
@@ -187,5 +204,12 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_OPEN_ADMIN = "open_admin"
         const val EXTRA_OPEN_CHAT = "open_chat"
+        const val EXTRA_ANSWER_CALL = "answer_call"
+
+        /**
+         * The app is on screen. An incoming call then shows only the app's own call screen;
+         * otherwise the notification pops up (phone in use) or opens full screen (locked).
+         */
+        val isVisible = kotlinx.coroutines.flow.MutableStateFlow(false)
     }
 }
